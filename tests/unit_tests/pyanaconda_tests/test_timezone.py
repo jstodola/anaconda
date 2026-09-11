@@ -17,7 +17,7 @@
 #
 import unittest
 from collections import OrderedDict
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from freezegun import freeze_time
 
@@ -152,3 +152,77 @@ class SystemTime(unittest.TestCase):
             None, None, None, 19, 15, "Asia/Aden"
         )
         exec_mock.assert_called_with("/usr/bin/date", ["--set=@1609517700"])
+
+
+class TimeInitialization(unittest.TestCase):
+    """Test initialization of the system clock from the RTC."""
+
+    def setUp(self):
+        self.timezone_proxy = Mock(IsUTC=True)
+
+    @patch('pyanaconda.timezone.execWithCapture')
+    def test_clock_synchronized(self, exec_mock):
+        """Test the detection of an already synchronized system clock."""
+        exec_mock.return_value = "yes\n"
+        assert timezone.is_system_clock_synchronized() is True
+        exec_mock.assert_called_once_with(
+            "timedatectl", ["show", "--property=NTPSynchronized", "--value"]
+        )
+
+        exec_mock.return_value = "no\n"
+        assert timezone.is_system_clock_synchronized() is False
+
+    @patch('pyanaconda.timezone.execWithCapture')
+    def test_clock_synchronized_failure(self, exec_mock):
+        """Test that an unusable timedatectl doesn't block the clock setup."""
+        exec_mock.side_effect = OSError("no such file")
+        assert timezone.is_system_clock_synchronized() is False
+
+    @patch('pyanaconda.timezone.arch.is_s390', return_value=False)
+    @patch('pyanaconda.timezone.is_system_clock_synchronized', return_value=False)
+    @patch('pyanaconda.timezone.execWithRedirect')
+    def test_time_initialize_from_rtc(self, exec_mock, sync_mock, arch_mock):
+        """Test that the clock is set from the RTC when nothing else has."""
+        timezone.time_initialize(self.timezone_proxy)
+        exec_mock.assert_called_once_with("hwclock", ["--hctosys", "--utc"])
+
+        exec_mock.reset_mock()
+        self.timezone_proxy.IsUTC = False
+        timezone.time_initialize(self.timezone_proxy)
+        exec_mock.assert_called_once_with("hwclock", ["--hctosys", "--localtime"])
+
+    @patch('pyanaconda.timezone.arch.is_s390', return_value=False)
+    @patch('pyanaconda.timezone.is_system_clock_synchronized', return_value=True)
+    @patch('pyanaconda.timezone.execWithRedirect')
+    def test_time_initialize_keeps_ntp_time(self, exec_mock, sync_mock, arch_mock):
+        """Test that a clock synchronized by chronyd is not overwritten.
+
+        The RTC can be hours off, so overwriting an NTP-disciplined clock
+        with it would break anything that needs a correct time later on,
+        for example validation of subscription certificates.
+        """
+        timezone.time_initialize(self.timezone_proxy)
+        exec_mock.assert_not_called()
+
+    @patch('pyanaconda.timezone.arch.is_s390', return_value=False)
+    @patch('pyanaconda.timezone.is_system_clock_synchronized', return_value=True)
+    @patch('pyanaconda.timezone.execWithRedirect')
+    def test_time_initialize_still_guesses_utc(self, exec_mock, sync_mock, arch_mock):
+        """Test that IsUTC is guessed even when the clock is left alone.
+
+        The guess is also used to write /etc/adjtime on the target system,
+        so it has to happen regardless of what we do with the system clock.
+        """
+        self.timezone_proxy.IsUTC = False
+        bootloader_proxy = Mock()
+        bootloader_proxy.DetectWindows.return_value = False
+
+        with patch('pyanaconda.timezone.flags') as flags_mock, \
+             patch('pyanaconda.timezone.thread_manager'), \
+             patch('pyanaconda.timezone.STORAGE') as storage_mock:
+            flags_mock.automatedInstall = False
+            storage_mock.get_proxy.return_value = bootloader_proxy
+            timezone.time_initialize(self.timezone_proxy)
+
+        assert self.timezone_proxy.IsUTC is True
+        exec_mock.assert_not_called()

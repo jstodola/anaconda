@@ -34,7 +34,7 @@ from blivet import arch
 from pyanaconda.anaconda_loggers import get_module_logger
 from pyanaconda.core.constants import THREAD_STORAGE
 from pyanaconda.core.threads import thread_manager
-from pyanaconda.core.util import execWithRedirect
+from pyanaconda.core.util import execWithCapture, execWithRedirect
 from pyanaconda.flags import flags
 from pyanaconda.modules.common.constants.objects import BOOTLOADER
 from pyanaconda.modules.common.constants.services import STORAGE
@@ -51,6 +51,27 @@ ETC_ZONES = ['GMT+1', 'GMT+2', 'GMT+3', 'GMT+4', 'GMT+5', 'GMT+6', 'GMT+7',
 
 NTP_PACKAGE = "chrony"
 NTP_SERVICE = "chronyd"
+
+
+def is_system_clock_synchronized():
+    """Has the system clock already been synchronized to an external time source?
+
+    The kernel clears the STA_UNSYNC status flag once an NTP daemon has
+    disciplined the system clock. systemd-timedated exposes that flag as the
+    NTPSynchronized property, which is what timedatectl reports here.
+
+    :return: True if the system clock has been synchronized, False otherwise
+    :rtype: bool
+    """
+    try:
+        output = execWithCapture(
+            "timedatectl", ["show", "--property=NTPSynchronized", "--value"]
+        )
+    except OSError as e:
+        log.warning("Could not query the clock synchronization status: %s", e)
+        return False
+
+    return output.strip() == "yes"
 
 
 def time_initialize(timezone_proxy):
@@ -70,6 +91,15 @@ def time_initialize(timezone_proxy):
         thread_manager.wait(THREAD_STORAGE)
         bootloader_proxy = STORAGE.get_proxy(BOOTLOADER)
         timezone_proxy.IsUTC = not bootloader_proxy.DetectWindows()
+
+    # The RTC is only a fallback source of time, so never let it overwrite a
+    # clock that chronyd has already synchronized over the network. We can get
+    # here long after chronyd was started, because guessing IsUTC above waits
+    # for the storage scan to finish.
+    if is_system_clock_synchronized():
+        log.debug("The system clock is already synchronized, "
+                  "not setting it from the RTC.")
+        return
 
     cmd = "hwclock"
     args = ["--hctosys"]
